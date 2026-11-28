@@ -292,26 +292,28 @@ def zip_python(ziel, dateien, passwort):
                 for block in iter(lambda: f.read(1 << 20), b""):
                     crc = zlib.crc32(block, crc)
             size = st.st_size
-            csize = size + 12
+            csize = size + (12 if pw else 0)
             dtime, ddate = _dos_time(st.st_mtime)
             fname = name.encode("utf-8")
+            flags = 0x0801 if pw else 0x0800
             z64 = size >= 0xFFFFFFFF or out.tell() >= 0xFFFFFFFF
             offset = out.tell()
             extra = struct.pack("<HHQQ", 1, 16, size, csize) if z64 else b""
-            out.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 45 if z64 else 20, 0x0801, 0, dtime, ddate, crc,
+            out.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 45 if z64 else 20, flags, 0, dtime, ddate, crc,
                                   0xFFFFFFFF if z64 else csize, 0xFFFFFFFF if z64 else size, len(fname), len(extra)))
             out.write(fname + extra)
-            zc = _ZipCrypto(pw)
-            out.write(zc.encrypt(secrets.token_bytes(11) + bytes([(crc >> 24) & 0xFF])))
+            if pw:
+                zc = _ZipCrypto(pw)
+                out.write(zc.encrypt(secrets.token_bytes(11) + bytes([(crc >> 24) & 0xFF])))
             with open(pfad, "rb") as f:
                 for block in iter(lambda: f.read(1 << 20), b""):
-                    out.write(zc.encrypt(block))
-            zentral.append((fname, crc, size, csize, offset, dtime, ddate))
+                    out.write(zc.encrypt(block) if pw else block)
+            zentral.append((fname, crc, size, csize, offset, dtime, ddate, flags))
         cd_start = out.tell()
-        for fname, crc, size, csize, offset, dtime, ddate in zentral:
+        for fname, crc, size, csize, offset, dtime, ddate, flags in zentral:
             z64 = size >= 0xFFFFFFFF or offset >= 0xFFFFFFFF
             extra = struct.pack("<HHQQQ", 1, 24, size, csize, offset) if z64 else b""
-            out.write(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 0x0300 | (45 if z64 else 20), 45 if z64 else 20, 0x0801, 0,
+            out.write(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 0x0300 | (45 if z64 else 20), 45 if z64 else 20, flags, 0,
                                   dtime, ddate, crc, 0xFFFFFFFF if z64 else csize, 0xFFFFFFFF if z64 else size,
                                   len(fname), len(extra), 0, 0, 0, 0o100644 << 16, 0xFFFFFFFF if z64 else offset))
             out.write(fname + extra)
@@ -350,7 +352,7 @@ def zip_erstellen(folder, namen, passwort, zipname):
         # zip liest das Passwort hier über die Kommandozeile; die läuft nur als root und nur kurz
         # -0 ungepackt (Fotos sind schon klein), -X ohne Zusatzinfos, -nw keine Platzhalter in Namen;
         # UTF-8-Umgebung, damit Umlaute in Dateinamen unter Windows richtig ankommen
-        r = subprocess.run([ZIP_BIN, "-q", "-0", "-X", "-nw", "-P", passwort, ziel] + ["./" + n for n in namen], cwd=folder,
+        r = subprocess.run([ZIP_BIN, "-q", "-0", "-X", "-nw"] + (["-P", passwort] if passwort else []) + [ziel] + ["./" + n for n in namen], cwd=folder,
                            capture_output=True, timeout=24 * 3600, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"})
         if r.returncode != 0:
             raise RuntimeError("SPEICHER" if b"No space" in r.stderr or b"write error" in r.stderr else "ZIP")
@@ -409,10 +411,11 @@ def teilen(konto, adir, auftrag, st):
     stunden = int(auftrag.get("gueltig_stunden", 0))
     if stunden not in GUELTIG:
         raise RuntimeError("AUFTRAG")
+    # passwort: Wort = ZIP mit Passwort · "" = ZIP ohne Passwort · fehlt (alte Apps) = Einzeldateien
     passwort = auftrag.get("passwort")
     if passwort is not None:
         passwort = str(passwort)
-        if not (1 <= len(passwort) <= 64) or any(ord(c) < 32 for c in passwort):
+        if len(passwort) > 64 or any(ord(c) < 32 for c in passwort):
             raise RuntimeError("AUFTRAG")
     dateien = auftrag.get("dateien") or []
     if not isinstance(dateien, list) or not dateien:
@@ -447,7 +450,7 @@ def teilen(konto, adir, auftrag, st):
     os.makedirs(SHARE_ROOT, mode=0o700, exist_ok=True)
     vfs = os.statvfs(SHARE_ROOT)
     # mit Passwort: Kopien + ZIP liegen kurz doppelt da
-    if vfs.f_bavail * vfs.f_frsize - gesamt * (2 if passwort else 1) < RESERVE:
+    if vfs.f_bavail * vfs.f_frsize - gesamt * (2 if passwort is not None else 1) < RESERVE:
         raise RuntimeError("SPEICHER")
 
     rand = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(26))
@@ -459,7 +462,7 @@ def teilen(konto, adir, auftrag, st):
             name = eindeutig(folder, name)
             lesen_als_konto(konto, src, erlaubt, verboten, os.path.join(folder, name))
             namen.append(name)
-        if passwort:
+        if passwort is not None:
             titel = str(auftrag.get("titel") or "Dateien")
             zipname = saubere_namen(os.path.splitext(titel)[0])[:80] + ".zip"
             namen = [zip_erstellen(folder, namen, passwort, zipname)]

@@ -39,8 +39,8 @@ sudo bash /tmp/pi-teilen/uninstall.sh
 Im Postfach: `anfragen/` (Aufträge der App), `ergebnisse/` (Antworten und `liste.json` mit den aktiven und gerade abgelaufenen Freigaben).
 
 ## Passwort
-Die Apps schicken immer ein Passwort mit (Vorschlag: ein einfaches Wort). Der Pi packt dann alles in
-**eine ZIP-Datei mit Passwort** (klassische ZIP-Verschlüsselung: öffnet überall ohne Zusatzprogramm,
+Die Apps schlagen ein Passwort vor (ein einfaches Wort; Feld leeren = ohne Passwort). Der Pi packt alles in
+**eine ZIP-Datei**, mit Passwort (klassische ZIP-Verschlüsselung: öffnet überall ohne Zusatzprogramm,
 ist aber nur eine leichte Hürde – der lange Zufalls-Link bleibt der eigentliche Schutz).
 Dateinamen in der ZIP: Umlaute umgeschrieben (ä → ae …), damit sie überall richtig ankommen.
 Ist `zip` installiert, geht das schnell; sonst übernimmt Python (langsamer, ca. 1 MB/s).

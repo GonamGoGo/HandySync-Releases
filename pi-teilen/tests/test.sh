@@ -123,6 +123,12 @@ for Z in /usr/bin/zip /nicht/da; do
   ok "Passwort in Liste ($Z)" '[ "$(res $RES "d[\"freigabe\"][\"passwort\"]")" = Vogel ]'
   ok "ZIP entschlüsselt ($Z)" 'python3 -c "import zipfile,sys;z=zipfile.ZipFile(\"$T/teilen/$RZ/Gruesse Juergen.zip\");sys.exit(0 if z.read(\"Gruesse Juergen.txt\",pwd=b\"Vogel\").decode()==\"Grüße\\n\" else 1)"'
   ok "Passwort nicht im Protokoll ($Z)" '! python3 $PY run 2>&1 | grep -q Vogel'
+  # leeres Passwort: ZIP ohne Verschlüsselung
+  auftrag nutzer1 $P1 auftrag17$(basename $Z)xx '{"aktion":"teilen","gueltig_stunden":1,"passwort":"","titel":"Bilder","dateien":[{"hochgeladen":"up.txt"}]}' /tmp/up.txt
+  python3 $PY run
+  RES=$P1/ergebnisse/auftrag17$(basename $Z)xx.json
+  RZ=$(res $RES 'd["freigabe"]["link"]' | cut -d/ -f4)
+  ok "ZIP ohne Passwort lesbar ($Z)" 'python3 -c "import zipfile,sys;z=zipfile.ZipFile(\"$T/teilen/$RZ/Bilder.zip\");i=z.infolist()[0];sys.exit(0 if z.read(\"up.txt\")==b\"hallo\\n\" and not i.flag_bits & 1 else 1)"'
 done
 unset PI_TEILEN_ZIP
 # 15 Kein Link im Protokoll
