@@ -11,6 +11,7 @@ python3 --version
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || { echo "python3 ab 3.9 nötig"; exit 1; }
 tailscale version | head -1
 command -v setfacl >/dev/null || { echo "setfacl fehlt (Paket acl)"; exit 1; }
+if command -v zip >/dev/null; then echo "zip: vorhanden (Passwort-ZIPs gehen schnell)"; else echo "zip: fehlt – Passwort-ZIPs gehen trotzdem, nur langsamer (ca. 1 MB/s)"; fi
 [ -d /mnt/ssd/users ] || { echo "/mnt/ssd/users fehlt"; exit 1; }
 
 echo "== 2. Programm"

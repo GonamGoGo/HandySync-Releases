@@ -38,6 +38,13 @@ sudo bash /tmp/pi-teilen/uninstall.sh
 
 Im Postfach: `anfragen/` (Aufträge der App), `ergebnisse/` (Antworten und `liste.json` mit den aktiven und gerade abgelaufenen Freigaben).
 
+## Passwort
+Die Apps schicken immer ein Passwort mit (Vorschlag: ein einfaches Wort). Der Pi packt dann alles in
+**eine ZIP-Datei mit Passwort** (klassische ZIP-Verschlüsselung: öffnet überall ohne Zusatzprogramm,
+ist aber nur eine leichte Hürde – der lange Zufalls-Link bleibt der eigentliche Schutz).
+Dateinamen in der ZIP: Umlaute umgeschrieben (ä → ae …), damit sie überall richtig ankommen.
+Ist `zip` installiert, geht das schnell; sonst übernimmt Python (langsamer, ca. 1 MB/s).
+
 ## Sicherheit
 - Jede Freigabe: eigener Ordner mit 26 Zufallszeichen (> 128 Bit), nur dieser Ordner wird freigegeben.
 - Das Konto ergibt sich aus dem Postfach, nie aus dem Auftrag.

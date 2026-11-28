@@ -36,6 +36,7 @@ import stat
 import subprocess
 import sys
 import time
+import zlib
 
 USERS = os.environ.get("PI_TEILEN_USERS", "/mnt/ssd/users")
 SHARE_ROOT = os.environ.get("PI_TEILEN_ROOT", "/mnt/ssd/teilen")
@@ -46,6 +47,7 @@ RESERVE = 2 * 1024 ** 3            # so viel muss nach dem Anlegen frei bleiben
 KEEP_EXPIRED = 7 * 24 * 3600       # abgelaufene Freigaben so lange in liste.json zeigen
 STALE_REQUEST = 24 * 3600          # unfertige Uploads danach wegräumen
 GUELTIG = {1, 24, 720}             # Stunden: 1 h, 24 h, 30 Tage
+ZIP_BIN = os.environ.get("PI_TEILEN_ZIP", "/usr/bin/zip")  # wenn vorhanden: schneller
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 STATE = os.path.join(STATE_DIR, "freigaben.json")
 
@@ -102,7 +104,7 @@ def alle_postfaecher():
 
 def load_state():
     try:
-        with open(STATE) as f:
+        with open(STATE, encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return {"freigaben": {}, "abgelaufen": []}
@@ -110,7 +112,7 @@ def load_state():
 
 def save_state(st):
     tmp = STATE + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump(st, f, indent=1)
         f.flush()
         os.fsync(f.fileno())
@@ -120,7 +122,7 @@ def save_state(st):
 def write_json_for(konto, path, data):
     """Ergebnis atomar schreiben: gehört dem Konto, 640 (admin liest über ACL mit)."""
     tmp = path + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640), "w") as f:
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640), "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
     os.chown(tmp, konto.uid, konto.gid)
     os.chmod(tmp, 0o640)
@@ -210,6 +212,8 @@ def lesen_als_konto(konto, path, erlaubt, verboten, ziel):
         except FileNotFoundError:
             pass
         code = (r.stderr or b"").decode(errors="replace").strip().splitlines()[-1:] or ["LESEN"]
+        if code[0] not in ("PFAD", "LESEN") and b"No space" in (r.stderr or b""):
+            code = ["SPEICHER"]
         raise RuntimeError(code[0] if code[0] in ("PFAD", "LESEN", "SPEICHER") else "LESEN")
 
 
@@ -231,6 +235,133 @@ def _lesen(path, erlaubt, verboten):
             shutil.copyfileobj(f, sys.stdout.buffer, 1024 * 1024)
     except OSError:
         sys.stderr.write("LESEN\n"); sys.exit(3)
+
+
+# ---------------------------------------------------------------- ZIP mit Passwort
+
+_CRC = [0] * 256
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = (_c >> 1) ^ 0xEDB88320 if _c & 1 else _c >> 1
+    _CRC[_i] = _c
+
+
+class _ZipCrypto:
+    """Klassische ZIP-Verschlüsselung (PKWARE). Öffnet überall, ist aber nur eine leichte Hürde."""
+
+    def __init__(self, pw):
+        self.k0, self.k1, self.k2 = 0x12345678, 0x23456789, 0x34567890
+        for b in pw:
+            self._upd(b)
+
+    def _upd(self, b):
+        self.k0 = (self.k0 >> 8) ^ _CRC[(self.k0 ^ b) & 0xFF]
+        self.k1 = ((self.k1 + (self.k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        self.k2 = (self.k2 >> 8) ^ _CRC[(self.k2 ^ (self.k1 >> 24)) & 0xFF]
+
+    def encrypt(self, data):
+        k0, k1, k2, crc = self.k0, self.k1, self.k2, _CRC
+        out = bytearray(len(data))
+        for i, p in enumerate(data):
+            t = (k2 | 2) & 0xFFFF
+            out[i] = p ^ (((t * (t ^ 1)) >> 8) & 0xFF)
+            k0 = (k0 >> 8) ^ crc[(k0 ^ p) & 0xFF]
+            k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+            k2 = (k2 >> 8) ^ crc[(k2 ^ (k1 >> 24)) & 0xFF]
+        self.k0, self.k1, self.k2 = k0, k1, k2
+        return bytes(out)
+
+
+def _dos_time(ts):
+    t = time.localtime(max(ts, 315532800))
+    return ((t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2),
+            ((t.tm_year - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday)
+
+
+def zip_python(ziel, dateien, passwort):
+    """Unkomprimierte ZIP (Fotos lassen sich nicht weiter verkleinern) mit Passwort, ZIP64-fähig."""
+    import struct
+    pw = passwort.encode("utf-8")
+    zentral = []
+    with open(ziel, "wb") as out:
+        for pfad, name in dateien:
+            st = os.stat(pfad)
+            crc = 0
+            with open(pfad, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    crc = zlib.crc32(block, crc)
+            size = st.st_size
+            csize = size + 12
+            dtime, ddate = _dos_time(st.st_mtime)
+            fname = name.encode("utf-8")
+            z64 = size >= 0xFFFFFFFF or out.tell() >= 0xFFFFFFFF
+            offset = out.tell()
+            extra = struct.pack("<HHQQ", 1, 16, size, csize) if z64 else b""
+            out.write(struct.pack("<IHHHHHIIIHH", 0x04034B50, 45 if z64 else 20, 0x0801, 0, dtime, ddate, crc,
+                                  0xFFFFFFFF if z64 else csize, 0xFFFFFFFF if z64 else size, len(fname), len(extra)))
+            out.write(fname + extra)
+            zc = _ZipCrypto(pw)
+            out.write(zc.encrypt(secrets.token_bytes(11) + bytes([(crc >> 24) & 0xFF])))
+            with open(pfad, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    out.write(zc.encrypt(block))
+            zentral.append((fname, crc, size, csize, offset, dtime, ddate))
+        cd_start = out.tell()
+        for fname, crc, size, csize, offset, dtime, ddate in zentral:
+            z64 = size >= 0xFFFFFFFF or offset >= 0xFFFFFFFF
+            extra = struct.pack("<HHQQQ", 1, 24, size, csize, offset) if z64 else b""
+            out.write(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 0x0300 | (45 if z64 else 20), 45 if z64 else 20, 0x0801, 0,
+                                  dtime, ddate, crc, 0xFFFFFFFF if z64 else csize, 0xFFFFFFFF if z64 else size,
+                                  len(fname), len(extra), 0, 0, 0, 0o100644 << 16, 0xFFFFFFFF if z64 else offset))
+            out.write(fname + extra)
+        cd_end = out.tell()
+        n = len(zentral)
+        if n >= 0xFFFF or cd_start >= 0xFFFFFFFF or cd_end - cd_start >= 0xFFFFFFFF:
+            out.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, n, n, cd_end - cd_start, cd_start))
+            out.write(struct.pack("<IIQI", 0x07064B50, 0, cd_end, 1))
+            out.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0))
+        else:
+            out.write(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, n, n, cd_end - cd_start, cd_start, 0))
+
+
+def ascii_name(name):
+    """Umlaute umschreiben, Rest-Sonderzeichen ersetzen: so zeigt jedes Entpack-Programm die Namen richtig."""
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue"), ("ß", "ss")):
+        name = name.replace(a, b)
+    import unicodedata
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode() or "datei"
+    return name
+
+
+def zip_erstellen(folder, namen, passwort, zipname):
+    """Alle Dateien in [folder] zu [zipname] (mit Passwort) packen, danach die Einzeldateien löschen."""
+    # Namen in der ZIP nur ASCII (Umlaute umgeschrieben): Windows und Android zeigen sie dann immer richtig
+    neu = []
+    for n in namen:
+        a = eindeutig(folder, ascii_name(n)) if ascii_name(n) != n else n
+        if a != n:
+            os.rename(os.path.join(folder, n), os.path.join(folder, a))
+        neu.append(a)
+    namen = neu
+    zipname = ascii_name(zipname)
+    ziel = os.path.join(folder, zipname)
+    if os.path.isfile(ZIP_BIN) and os.access(ZIP_BIN, os.X_OK):
+        # zip liest das Passwort hier über die Kommandozeile; die läuft nur als root und nur kurz
+        # -0 ungepackt (Fotos sind schon klein), -X ohne Zusatzinfos, -nw keine Platzhalter in Namen;
+        # UTF-8-Umgebung, damit Umlaute in Dateinamen unter Windows richtig ankommen
+        r = subprocess.run([ZIP_BIN, "-q", "-0", "-X", "-nw", "-P", passwort, ziel] + ["./" + n for n in namen], cwd=folder,
+                           capture_output=True, timeout=24 * 3600, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"})
+        if r.returncode != 0:
+            raise RuntimeError("SPEICHER" if b"No space" in r.stderr or b"write error" in r.stderr else "ZIP")
+    else:
+        try:
+            zip_python(ziel, [(os.path.join(folder, n), n) for n in namen], passwort)
+        except OSError:
+            raise RuntimeError("SPEICHER")
+    for n in namen:
+        os.unlink(os.path.join(folder, n))
+    return zipname
 
 
 # ---------------------------------------------------------------- Aufträge
@@ -278,6 +409,11 @@ def teilen(konto, adir, auftrag, st):
     stunden = int(auftrag.get("gueltig_stunden", 0))
     if stunden not in GUELTIG:
         raise RuntimeError("AUFTRAG")
+    passwort = auftrag.get("passwort")
+    if passwort is not None:
+        passwort = str(passwort)
+        if not (1 <= len(passwort) <= 64) or any(ord(c) < 32 for c in passwort):
+            raise RuntimeError("AUFTRAG")
     dateien = auftrag.get("dateien") or []
     if not isinstance(dateien, list) or not dateien:
         raise RuntimeError("AUFTRAG")
@@ -310,7 +446,8 @@ def teilen(konto, adir, auftrag, st):
 
     os.makedirs(SHARE_ROOT, mode=0o700, exist_ok=True)
     vfs = os.statvfs(SHARE_ROOT)
-    if vfs.f_bavail * vfs.f_frsize - gesamt < RESERVE:
+    # mit Passwort: Kopien + ZIP liegen kurz doppelt da
+    if vfs.f_bavail * vfs.f_frsize - gesamt * (2 if passwort else 1) < RESERVE:
         raise RuntimeError("SPEICHER")
 
     rand = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(26))
@@ -322,6 +459,10 @@ def teilen(konto, adir, auftrag, st):
             name = eindeutig(folder, name)
             lesen_als_konto(konto, src, erlaubt, verboten, os.path.join(folder, name))
             namen.append(name)
+        if passwort:
+            titel = str(auftrag.get("titel") or "Dateien")
+            zipname = saubere_namen(os.path.splitext(titel)[0])[:80] + ".zip"
+            namen = [zip_erstellen(folder, namen, passwort, zipname)]
         funnel_on(rand, folder)
     except Exception:
         try:
@@ -338,6 +479,7 @@ def teilen(konto, adir, auftrag, st):
         "bytes": sum(os.path.getsize(os.path.join(folder, n)) for n in namen),
         "titel": str(auftrag.get("titel") or (namen[0] if len(namen) == 1 else "%d Dateien" % len(namen)))[:120],
         "erstellt": jetzt, "ablauf": jetzt + stunden * 3600,
+        "passwort": passwort or "",
     }
     st["freigaben"][fid] = eintrag
     save_state(st)
@@ -375,6 +517,7 @@ def beenden(fid, st, grund="beendet"):
 
 def oeffentlich(f, host):
     d = {k: f[k] for k in ("id", "konto", "titel", "dateien", "bytes", "erstellt", "ablauf")}
+    d["passwort"] = f.get("passwort", "")
     d["link"] = "https://%s/%s/" % (host, f["rand"])
     return d
 
@@ -426,7 +569,7 @@ def auftraege(st):
             try:
                 jf = os.path.join(adir, "auftrag.json")
                 fd = os.open(jf, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd) as f:
+                with os.fdopen(fd, encoding="utf-8") as f:
                     if os.fstat(f.fileno()).st_size > 1_000_000:
                         raise RuntimeError("AUFTRAG")
                     auftrag = json.load(f)
@@ -447,9 +590,11 @@ def auftraege(st):
                     raise RuntimeError("AUFTRAG")
             except RuntimeError as e:
                 ergebnis["code"] = str(e)
+                log("Auftrag von %s abgelehnt: %s" % (k.name, e))
             except (OSError, ValueError) as e:
                 ergebnis["code"] = "AUFTRAG"
                 log("Auftrag von %s fehlerhaft: %s" % (k.name, type(e).__name__))
+                if os.environ.get("PI_TEILEN_DEBUG"): import traceback; traceback.print_exc()
             shutil.rmtree(adir, ignore_errors=True)
             if os.path.isdir(erg):
                 write_json_for(k, os.path.join(erg, aid + ".json"), ergebnis)

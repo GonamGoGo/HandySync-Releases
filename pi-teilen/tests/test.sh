@@ -110,6 +110,21 @@ ok "konto-Feld ignoriert" '[ "$(res $P2/ergebnisse/auftrag0013.json "d[\"code\"]
 auftrag nutzer1 $P1 auftrag0014 '{"aktion":"teilen","gueltig_stunden":1,"dateien":[{"pfad":"/teilen/ergebnisse/liste.json"}]}'
 python3 $PY run
 ok "Postfach nicht teilbar" '[ "$(res $P1/ergebnisse/auftrag0014.json "d[\"code\"]")" = PFAD ]'
+# 16 Mit Passwort: nur ZIP, entschlüsselbar (mit zip-Programm und ohne)
+for Z in /usr/bin/zip /nicht/da; do
+  export PI_TEILEN_ZIP=$Z
+  echo "Grüße" > "/tmp/Grüße Jürgen.txt"
+  auftrag nutzer1 $P1 auftrag16$(basename $Z)xx '{"aktion":"teilen","gueltig_stunden":1,"passwort":"Vogel","titel":"Grüße Jürgen.txt","dateien":[{"hochgeladen":"Grüße Jürgen.txt"},{"hochgeladen":"up.txt"}]}' "/tmp/Grüße Jürgen.txt" /tmp/up.txt
+  python3 $PY run
+  RES=$P1/ergebnisse/auftrag16$(basename $Z)xx.json
+  ok "Passwort-Freigabe ok ($Z)" '[ "$(res $RES "d[\"status\"]")" = ok ]'
+  RZ=$(res $RES 'd["freigabe"]["link"]' | cut -d/ -f4)
+  ok "nur eine ZIP ($Z)" '[ "$(ls $T/teilen/$RZ)" = "Gruesse Juergen.zip" ]'
+  ok "Passwort in Liste ($Z)" '[ "$(res $RES "d[\"freigabe\"][\"passwort\"]")" = Vogel ]'
+  ok "ZIP entschlüsselt ($Z)" 'python3 -c "import zipfile,sys;z=zipfile.ZipFile(\"$T/teilen/$RZ/Gruesse Juergen.zip\");sys.exit(0 if z.read(\"Gruesse Juergen.txt\",pwd=b\"Vogel\").decode()==\"Grüße\\n\" else 1)"'
+  ok "Passwort nicht im Protokoll ($Z)" '! python3 $PY run 2>&1 | grep -q Vogel'
+done
+unset PI_TEILEN_ZIP
 # 15 Kein Link im Protokoll
 python3 $PY run > $T/log.txt 2>&1
 ok "Freigabe-Ordner 700" '[ "$(stat -c %a $T/teilen)" = 700 ]'
