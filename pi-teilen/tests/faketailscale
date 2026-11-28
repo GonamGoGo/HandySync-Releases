@@ -1,0 +1,23 @@
+#!/usr/bin/python3
+import json, os, sys
+S = "/tmp/pt/ts.json"
+st = json.load(open(S)) if os.path.exists(S) else {}
+a = sys.argv[1:]
+host = "homepi.tail71d64f.ts.net"
+def save(): json.dump(st, open(S, "w"))
+if a[:3] == ["serve", "status", "--json"]:
+    print(json.dumps({"Web": {host + ":443": {"Handlers": {p: {"Path": f} for p, f in st.items()}}}, "AllowFunnel": {host + ":443": True}} if st else {}))
+elif a[:2] == ["status", "--json"]:
+    print(json.dumps({"Self": {"DNSName": host + "."}}))
+elif a[:2] == ["serve", "reset"]:
+    st.clear(); save()
+elif a[0] == "funnel":
+    path = [x for x in a if x.startswith("--set-path=")][0].split("=", 1)[1]
+    if a[-1] == "off":
+        if os.path.exists("/tmp/pt/offfail"):
+            print("handler does not exist"); sys.exit(1)
+        st.pop(path, None); save()
+    else:
+        if os.path.exists("/tmp/pt/nofunnel"):
+            print("Funnel not available"); sys.exit(1)
+        st[path] = a[-1]; save()
